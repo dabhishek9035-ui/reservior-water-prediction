@@ -9,7 +9,7 @@ import { AGENT_BASE_URL } from '@/config';
 const AGENT_BASE = AGENT_BASE_URL.replace(/\/$/, '');
 
 export type PageContext = {
-  page?: 'home' | 'dams' | 'predictions';
+  page?: 'home' | 'dams' | 'predictions' | 'simulation';
   dam_id?: string;
   horizon?: Horizon;
   as_of?: string;

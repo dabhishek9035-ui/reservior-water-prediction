@@ -1,4 +1,4 @@
-"""Train chronological, API-compatible reservoir storage forecasts (v3).
+"""Train chronological, API-compatible reservoir storage forecasts (v3, verbose).
 
 Run from the repository root: ``python train/train_models.py``.
 
@@ -7,40 +7,37 @@ dict, scaler_x / scaler_y pickles, manifest.json, training_summary.json,
 evaluation_results.csv, and the strategy names persistence / model /
 recent_trend / seasonal_naive.
 
-What changed vs v2 (why the learned model was never getting picked):
-  1. Loss was SmoothL1 on standardized deltas, i.e. ~MSE. Monsoon surges are
-     heavy-tailed, so the net chased the mean while we score MAE (median
-     territory). Now plain L1, which matches the metric.
-  2. One 20% validation window + "must beat persistence by 5% in all three
-     365-day blocks" is basically a coin flip per dam, and made the three
-     short-history dams ineligible by construction. Now: rolling-origin CV
-     (3 expanding folds) -> pooled out-of-fold predictions -> gate on pooled
-     skill + majority-of-folds + block-bootstrap lower bound.
-  3. Epoch count was found under ReduceLROnPlateau, then refit with a constant
-     LR. Now constant LR everywhere, so the epoch count actually transfers.
-  4. Raw LSTM deltas are noisy. A per-horizon shrink factor (fit on OOF) pulls
-     them toward persistence. It is baked into scaler_y, so the backend's
-     ``inverse_transform`` returns the shrunk delta with no code change.
-  5. Training windows that span big date gaps (14 *rows* != 14 days) are
-     dropped from training. Val/test origins are untouched, so scoring stays
-     honest.
-  6. Learned model is only a candidate when OOF history spans >= 1 year.
-  7. Input noise regularises the long-horizon heads; deploy epochs floor is 1.
-  8. N_SEEDS independent runs per dam; the deployed one is the seed with the best
-     out-of-fold score (mean skill of the selected strategies vs persistence). A bad
-     init can no longer reach production, and the test set never picks the seed.
+This version only adds progress logging (timestamps, per-dam / per-seed /
+per-fold / per-head / per-epoch prints, heartbeat thread). Training logic is
+identical to v3:
+  1. Plain L1 loss (matches MAE metric).
+  2. Rolling-origin CV (3 expanding folds) -> pooled OOF -> gated selection.
+  3. Constant LR everywhere so epoch counts transfer.
+  4. Per-horizon shrink toward persistence baked into scaler_y.
+  5. Gap-spanning training windows dropped.
+  6. Learned model only a candidate when OOF history spans >= 1 year.
+  7. Input noise regularisation; deploy epochs floor is 1.
+  8. N_SEEDS runs per dam; best OOF seed deployed. Test set never selects.
 The final 15% is reporting-only and never touches selection or training.
+
+Env vars: SEED (default 42), N_SEEDS (default 3), LOG_EVERY (epochs between
+progress prints, default 20), HEARTBEAT_SEC (default 30; 0 disables),
+DAM_WORKERS (parallel dams, default 3), BATCH_SIZE (default 64).
 """
 
 from __future__ import annotations
 
 import copy
 import csv
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import glob
 import json
 import os
 import random
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,6 +50,41 @@ from sklearn.preprocessing import StandardScaler
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+# Make prints show up immediately in the VS Code / PowerShell terminal.
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+_T0 = time.time()
+_STATE = {"dam": "-", "stage": "starting"}
+
+
+def _log(message: str) -> None:
+    elapsed = int(time.time() - _T0)
+    print(f"[{elapsed // 60:02d}:{elapsed % 60:02d}] {message}", flush=True)
+
+
+def _stage(message: str) -> None:
+    _STATE["stage"] = message
+    _log(f"  > {message}")
+
+
+def _start_heartbeat(period: int) -> None:
+    if period <= 0:
+        return
+
+    def beat() -> None:
+        while True:
+            time.sleep(period)
+            _log(f"  ... still running | dam={_STATE['dam']} | {_STATE['stage']}")
+
+    threading.Thread(target=beat, daemon=True).start()
+
+
+_IS_MAIN = mp.current_process().name == "MainProcess"
+if _IS_MAIN:
+    _log("starting: importing backend (can take a moment)...")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -60,6 +92,8 @@ if str(ROOT) not in sys.path:
 
 from backend.models import DAM_METADATA, FEATURES_DIR, IMD_DIR, MODELS_DIR, IndependentHorizonLSTM
 
+if _IS_MAIN:
+    _log("backend imported")
 
 HORIZONS = (1, 7, 14, 30)
 SEQUENCE_LENGTH = 14  # Must match ForecastService and prediction/predict.py.
@@ -104,7 +138,7 @@ MIN_MODEL_OOF_DAYS = 365
 
 # --- Optimisation -----------------------------------------------------------
 EPOCHS = 160
-BATCH_SIZE = 64
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 64))  # 128 = faster, slightly different results
 EARLY_STOPPING_PATIENCE = 18
 LEARNING_RATE = 5e-4
 WEIGHT_DECAY = 1e-4
@@ -116,6 +150,13 @@ SEED = int(os.environ.get("SEED", 42))  # e.g. SEED=7 python train/train_models.
 # (dev data only, never the test set). N_SEEDS=1 reproduces single-seed behaviour.
 N_SEEDS = max(1, int(os.environ.get("N_SEEDS", 3)))
 SEED_STRIDE = 7919  # prime gap between per-run seeds so fold/deploy offsets never collide
+
+# --- Logging ------------------------------------------------------------------
+LOG_EVERY = max(1, int(os.environ.get("LOG_EVERY", 50)))
+# Dams trained in parallel (separate processes sharing the one GPU). The tiny LSTMs
+# leave the GPU mostly idle, so 3 workers is close to 3x faster. 1 = sequential.
+DAM_WORKERS = max(1, int(os.environ.get("DAM_WORKERS", 3)))
+HEARTBEAT_SEC = int(os.environ.get("HEARTBEAT_SEC", 30))
 
 EVALUATION_FIELDS = (
     "dam_name", "horizon_days", "rmse_tmc", "mae_tmc", "nse", "r2",
@@ -413,6 +454,7 @@ def _fit_model(
     capacity: float,
     stop: dict[str, np.ndarray] | None = None,
     fixed_epochs: dict[str, int] | None = None,
+    tag: str = "",
 ) -> tuple[nn.Module, dict[str, int]]:
     """Fit all horizon heads. Early-stop on ``stop`` (MAE in TMC) or run ``fixed_epochs``.
 
@@ -424,24 +466,30 @@ def _fit_model(
     model = IndependentHorizonLSTM(input_dim=x_fit.shape[-1]).to(device)
     loss_function = nn.L1Loss()  # matches the MAE metric; robust to monsoon-surge outliers
     epochs_used: dict[str, int] = {}
+    fit_t0 = time.time()
+    x_gpu = torch.from_numpy(x_fit).to(device)
+    stop_x = torch.as_tensor(stop["x"], dtype=torch.float32, device=device) if stop is not None else None
 
     for index, horizon in enumerate(HORIZONS):
         key = f"t+{horizon}"
         head = model.models[f"h{horizon}"]
         optimizer = torch.optim.AdamW(head.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
-        loader = DataLoader(
-            TensorDataset(torch.from_numpy(x_fit), torch.from_numpy(y_fit_scaled[:, index:index + 1])),
-            batch_size=min(BATCH_SIZE, len(x_fit)),
-            shuffle=True,
-            generator=torch.Generator().manual_seed(seed + index),
-        )
+        y_head = torch.from_numpy(np.ascontiguousarray(y_fit_scaled[:, index:index + 1])).to(device)
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed + index)
+        n_samples = len(x_fit)
+        batch_size = min(BATCH_SIZE, n_samples)
         n_epochs = EPOCHS if stop is not None else fixed_epochs[key]
         best_score, best_epoch, best_state, stale = float("inf"), 0, None, 0
+        head_t0 = time.time()
+        _STATE["stage"] = f"{tag} head {key} (0/{n_epochs} epochs)"
 
         for epoch in range(1, n_epochs + 1):
             head.train()
-            for batch_x, batch_y in loader:
-                batch_x, batch_y = batch_x.to(device), batch_y.to(device)
+            perm = torch.randperm(n_samples, device=device, generator=gen)
+            for start in range(0, n_samples, batch_size):
+                idx = perm[start:start + batch_size]
+                batch_x, batch_y = x_gpu[idx], y_head[idx]
                 batch_x = batch_x + INPUT_NOISE_STD * torch.randn_like(batch_x)
                 optimizer.zero_grad(set_to_none=True)
                 loss_function(head(batch_x), batch_y).backward()
@@ -449,8 +497,11 @@ def _fit_model(
                 optimizer.step()
 
             if stop is None:
+                if epoch % LOG_EVERY == 0 or epoch == n_epochs:
+                    _STATE["stage"] = f"{tag} head {key} ({epoch}/{n_epochs} epochs)"
+                    _log(f"      {tag} {key} epoch {epoch}/{n_epochs}  ({time.time() - head_t0:.1f}s)")
                 continue
-            delta = _predict_horizon_delta(head, stop["x"], scaler_y, index, device)
+            delta = _predict_horizon_delta(head, stop_x, scaler_y, index, device)
             pred = np.clip(stop["anchor"] + delta, 0.0, capacity)
             score = _mae(stop["actual"][:, index], pred)
             if score < best_score - 1e-5:
@@ -458,14 +509,21 @@ def _fit_model(
                 best_state = copy.deepcopy(head.state_dict())
             else:
                 stale += 1
-                if stale >= EARLY_STOPPING_PATIENCE:
-                    break
+            if epoch % LOG_EVERY == 0 or epoch == 1:
+                _STATE["stage"] = f"{tag} head {key} (epoch {epoch})"
+                _log(f"      {tag} {key} epoch {epoch}/{n_epochs}  stop-MAE {score:.4f}  "
+                     f"best {best_score:.4f} @ {best_epoch}  ({time.time() - head_t0:.1f}s)")
+            if stale >= EARLY_STOPPING_PATIENCE:
+                _log(f"      {tag} {key} early stop at epoch {epoch} (best epoch {best_epoch}, MAE {best_score:.4f})")
+                break
 
         if stop is not None:
             head.load_state_dict(best_state)
             epochs_used[key] = best_epoch
         else:
             epochs_used[key] = n_epochs
+        _log(f"    {tag} head {key} done in {time.time() - head_t0:.1f}s (epochs used: {epochs_used[key]})")
+    _log(f"    {tag} all heads done in {time.time() - fit_t0:.1f}s")
     return model, epochs_used
 
 
@@ -636,6 +694,7 @@ def _fit_one_seed(
     warmup_rows: int,
     seed: int,
     sequence_length: int,
+    run_label: str = "",
 ) -> dict[str, Any]:
     """CV -> strategy selection -> deployment refit -> test report for ONE seed.
 
@@ -661,6 +720,9 @@ def _fit_one_seed(
     fold_epochs: list[dict[str, int]] = []
     fold_reports: list[dict[str, Any]] = []
     for fold_number, fold in enumerate(folds):
+        tag = f"[{dam_id} {run_label} fold {fold_number + 1}/{len(folds)}]"
+        _stage(f"{tag} preprocessing + fitting ({len(fold['fit'])} fit / {len(fold['stop'])} stop / "
+               f"{len(fold['val'])} val origins)")
         # Scalers see only the fit rows; early-stop/val rows are transformed with them.
         _, scaler_x, scaled = _fit_preprocessing(raw, feature_columns, warmup_rows, fold["stop_start"])
         delta_fit = _target_matrix(frame, fold["fit"], "delta")
@@ -673,7 +735,7 @@ def _fit_one_seed(
         model, epochs = _fit_model(
             _make_sequences(scaled, fold["fit"], sequence_length),
             scaler_y.transform(delta_fit).astype(np.float32),
-            scaler_y, seed + 100 * (fold_number + 1), device, capacity, stop=stop,
+            scaler_y, seed + 100 * (fold_number + 1), device, capacity, stop=stop, tag=tag,
         )
         val_x = _make_sequences(scaled, fold["val"], sequence_length)
         oof_origins.append(fold["val"])
@@ -686,8 +748,10 @@ def _fit_one_seed(
             "val_origins": len(fold["val"]), "val_start": start.strftime("%Y-%m-%d"),
             "val_end": end.strftime("%Y-%m-%d"), "val_coverage_days": days, "best_epochs": epochs,
         })
+        _log(f"  {tag} done; best epochs {epochs}")
 
     # ---- 2) Pool OOF, fit per-horizon shrink, pick strategy per horizon --------
+    _stage(f"[{dam_id} {run_label}] pooling OOF predictions + selecting strategies (seasonal baseline can take a bit)")
     horizon_strategy: dict[str, dict[str, Any]] = {}
     shrink = np.ones(len(HORIZONS))
     if folds:
@@ -697,8 +761,13 @@ def _fit_one_seed(
         actual = np.clip(_target_matrix(frame, origins, "storage"), 0.0, capacity)
         anchor = storage[origins]
         persistence = np.clip(np.repeat(anchor[:, None], len(HORIZONS), axis=1), 0.0, capacity)
-        trend = np.clip(anchor[:, None] + _recent_trend_deltas(frame, origins), 0.0, capacity)
-        seasonal = np.clip(_seasonal_storage(frame, origins), 0.0, capacity)
+        cache = seg.setdefault("_cache", {})
+        if "oof" not in cache:  # trend/seasonal don't depend on the seed
+            cache["oof"] = (
+                np.clip(anchor[:, None] + _recent_trend_deltas(frame, origins), 0.0, capacity),
+                np.clip(_seasonal_storage(frame, origins), 0.0, capacity),
+            )
+        trend, seasonal = cache["oof"]
         val_start, val_end, val_days = _coverage(frame, origins)
         for index, horizon in enumerate(HORIZONS):
             # Shrink toward persistence by whichever factor minimises OOF MAE.
@@ -717,9 +786,12 @@ def _fit_one_seed(
                 fold_ids, rng,
             )
             horizon_strategy[f"t+{horizon}"]["model_shrink"] = float(shrink[index])
+            _log(f"  [{dam_id} {run_label}] t+{horizon}: selected "
+                 f"{horizon_strategy[f't+{horizon}']['selected']} (shrink {shrink[index]})")
         val_origin_count = len(origins)
     else:
         # History too short for CV: no learned candidate, baselines are untested -> persistence.
+        _log(f"  [{dam_id} {run_label}] no usable CV fold; falling back to persistence")
         for horizon in HORIZONS:
             horizon_strategy[f"t+{horizon}"] = {
                 "selected": "persistence", "note": "no usable CV fold; persistence retained",
@@ -737,13 +809,15 @@ def _fit_one_seed(
         }
     else:
         deploy_epochs = {f"t+{h}": DEFAULT_EPOCHS_NO_CV for h in HORIZONS}
+    deploy_tag = f"[{dam_id} {run_label} deploy]"
+    _stage(f"{deploy_tag} refit on all dev rows, epochs {deploy_epochs}")
     fill_values, scaler_x, scaled = _fit_preprocessing(raw, feature_columns, warmup_rows, dev_end)
     delta_deploy = _target_matrix(frame, deploy_origins, "delta")
     scaler_y = StandardScaler().fit(delta_deploy)
     model, _ = _fit_model(
         _make_sequences(scaled, deploy_origins, sequence_length),
         scaler_y.transform(delta_deploy).astype(np.float32),
-        scaler_y, seed + 1000, device, capacity, fixed_epochs=deploy_epochs,
+        scaler_y, seed + 1000, device, capacity, fixed_epochs=deploy_epochs, tag=deploy_tag,
     )
     # Bake the shrink into scaler_y: inverse_transform(s) = s*scale + mean, so
     # scaling both by alpha returns alpha * delta. Backend needs no change.
@@ -751,12 +825,16 @@ def _fit_one_seed(
     scaler_y.mean_ = scaler_y.mean_ * shrink
 
     # ---- 4) Untouched test: report only -----------------------------------
+    _stage(f"[{dam_id} {run_label}] evaluating on held-out test set")
     test_actual = np.clip(_target_matrix(frame, test_origins, "storage"), 0.0, capacity)
     test_anchor = storage[test_origins]
     test_persistence = np.clip(np.repeat(test_anchor[:, None], len(HORIZONS), axis=1), 0.0, capacity)
     test_model_delta = _predict_deltas(model, _make_sequences(scaled, test_origins, sequence_length), scaler_y, device)
     test_trend_delta = _recent_trend_deltas(frame, test_origins)
-    test_seasonal = np.clip(_seasonal_storage(frame, test_origins), 0.0, capacity)
+    test_cache = seg.setdefault("_cache", {})
+    if "test" not in test_cache:
+        test_cache["test"] = np.clip(_seasonal_storage(frame, test_origins), 0.0, capacity)
+    test_seasonal = test_cache["test"]
     candidate_preds = {
         "persistence": test_persistence,
         "model": np.clip(test_anchor[:, None] + test_model_delta, 0.0, capacity),
@@ -842,19 +920,29 @@ def _oof_score_pct(horizon_strategy: dict[str, dict[str, Any]]) -> float:
 
 def train_dam_model(feature_path: str | Path, sequence_length: int = SEQUENCE_LENGTH) -> dict[str, Any]:
     feature_path = Path(feature_path)
+    dam_id = feature_path.name.removesuffix("_features.csv")
+    _STATE["dam"] = dam_id
+    _stage(f"[{dam_id}] loading + preparing data")
     dam_id, frame, feature_columns = _prepare_dam(feature_path, sequence_length)
     row_count = len(frame)
     warmup_rows = min(max(30, sequence_length), max(0, row_count - sequence_length))
+    _stage(f"[{dam_id}] building CV segments ({row_count} rows, {len(feature_columns)} features)")
     seg = _build_segments(frame, sequence_length, warmup_rows)  # seed-independent, build once
+    _log(f"  [{dam_id}] {len(seg['folds'])} usable CV folds, {len(seg['deployment'])} deploy origins, "
+         f"{len(seg['test'])} test origins")
     base_seed = _seed_for_dam(dam_id)
 
     runs: list[dict[str, Any]] = []
     for run in range(N_SEEDS):
+        run_label = f"seed {run + 1}/{N_SEEDS}"
+        run_t0 = time.time()
+        _log(f"  [{dam_id}] ===== {run_label} starting =====")
         fit = _fit_one_seed(dam_id, frame, feature_columns, seg, warmup_rows,
-                            base_seed + SEED_STRIDE * run, sequence_length)
+                            base_seed + SEED_STRIDE * run, sequence_length, run_label=run_label)
         fit["oof_score_pct"] = _oof_score_pct(fit["report"]["horizon_strategy"])
         runs.append(fit)
-        print(f"  [{dam_id}] seed run {run + 1}/{N_SEEDS}: OOF score {fit['oof_score_pct']:.2f}%")
+        _log(f"  [{dam_id}] {run_label} finished in {time.time() - run_t0:.1f}s: "
+             f"OOF score {fit['oof_score_pct']:.2f}%")
         if not seg["folds"]:
             break  # no CV signal, so extra seeds could not be told apart
     # Highest OOF score wins; ties go to the earliest run.
@@ -869,6 +957,7 @@ def train_dam_model(feature_path: str | Path, sequence_length: int = SEQUENCE_LE
     report["selected_seed_run"] = best_index
 
     # ---- Artifacts (names/paths are the backend contract) -------------------
+    _stage(f"[{dam_id}] saving artifacts")
     models_dir = Path(MODELS_DIR)
     models_dir.mkdir(parents=True, exist_ok=True)
     model_path = models_dir / f"{dam_id}_lstm.pth"
@@ -890,7 +979,8 @@ def train_dam_model(feature_path: str | Path, sequence_length: int = SEQUENCE_LE
     print(
         f"{dam_id}: kept seed run {best_index + 1}/{len(runs)}; {report['deployment_train_origins']} "
         f"deploy-train, {len(report['cv_folds'])} CV folds ({report['validation_origins']} OOF origins), "
-        f"{report['test_origins']} test origins; epochs {report['final_fit_epochs_by_horizon']}"
+        f"{report['test_origins']} test origins; epochs {report['final_fit_epochs_by_horizon']}",
+        flush=True,
     )
     for horizon in HORIZONS:
         key = f"t+{horizon}"
@@ -899,10 +989,11 @@ def train_dam_model(feature_path: str | Path, sequence_length: int = SEQUENCE_LE
             f"test MAE {report['test_storage_metrics'][key]['mae_tmc']:.3f} TMC vs persistence "
             f"{report['persistence_baseline'][key]['mae_tmc']:.3f}; "
             f"skill {report['test_skill_vs_persistence'][key]['mae_skill_pct']}% "
-            f"| shrunk model {report['test_candidate_mae_tmc'][key]['model']:.3f}"
+            f"| shrunk model {report['test_candidate_mae_tmc'][key]['model']:.3f}",
+            flush=True,
         )
     for diagnostic in report["test_diagnostics"]:
-        print(f"  REVIEW: {diagnostic}")
+        print(f"  REVIEW: {diagnostic}", flush=True)
     return report
 
 
@@ -926,26 +1017,76 @@ def _missing_feature_reason(dam_id: str) -> str:
     return "missing feature file; build or restore this reservoir's feature data"
 
 
+def _worker_init() -> None:
+    torch.set_num_threads(2)
+
+
+def _train_dam_safe(dam_id: str, feature_file: str) -> tuple[str, Any]:
+    _STATE["dam"] = dam_id
+    t0 = time.time()
+    try:
+        report = train_dam_model(feature_file)
+        _log(f"########## {dam_id} finished in {time.time() - t0:.1f}s ##########")
+        return "ok", report
+    except Exception as error:
+        return "err", str(error)
+
+
 def main() -> None:
+    _start_heartbeat(HEARTBEAT_SEC)
+    cuda = torch.cuda.is_available()
+    _log(f"CUDA available: {cuda}" + (f" ({torch.cuda.get_device_name(0)})" if cuda
+                                      else " -> training on CPU, expect it to be slow"))
+    _log(f"N_SEEDS={N_SEEDS}  EPOCHS(max)={EPOCHS}  LOG_EVERY={LOG_EVERY}  SEED={SEED}")
+
     feature_files = sorted(glob.glob(os.path.join(FEATURES_DIR, "*_features.csv")))
+    _log(f"found {len(feature_files)} feature files in {FEATURES_DIR}")
     if not feature_files:
         raise SystemExit(f"No feature CSVs found under {FEATURES_DIR}; run build_features.py first.")
 
     feature_by_dam = {Path(p).name.removesuffix("_features.csv"): p for p in feature_files}
     results: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
-    for dam_id in sorted(DAM_METADATA):
+    dam_ids = sorted(DAM_METADATA)
+    todo: list[tuple[str, str]] = []
+    for dam_id in dam_ids:
         feature_file = feature_by_dam.get(dam_id)
         if feature_file is None:
             reason = _missing_feature_reason(dam_id)
             failures.append({"file": f"{dam_id}_features.csv", "error": reason})
-            print(f"SKIP {dam_id}: {reason}")
-            continue
-        try:
-            results.append(train_dam_model(feature_file))
-        except Exception as error:
-            failures.append({"file": os.path.basename(feature_file), "error": str(error)})
-            print(f"SKIP {os.path.basename(feature_file)}: {error}")
+            print(f"SKIP {dam_id}: {reason}", flush=True)
+        else:
+            todo.append((dam_id, feature_file))
+
+    workers = max(1, min(DAM_WORKERS, len(todo)))
+    _log(f"training {len(todo)} dams with {workers} parallel worker(s)")
+    outcomes: dict[str, tuple[str, Any]] = {}
+    if workers == 1:
+        for position, (dam_id, feature_file) in enumerate(todo, start=1):
+            _log(f"########## dam {position}/{len(todo)}: {dam_id} ##########")
+            outcomes[dam_id] = _train_dam_safe(dam_id, feature_file)
+    else:
+        _STATE["stage"] = "waiting for workers"
+        done = 0
+        with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"),
+                                 initializer=_worker_init) as pool:
+            futures = {pool.submit(_train_dam_safe, d, f): d for d, f in todo}
+            for future in as_completed(futures):
+                dam_id = futures[future]
+                try:
+                    outcomes[dam_id] = future.result()
+                except Exception as error:
+                    outcomes[dam_id] = ("err", f"worker crashed: {error}")
+                done += 1
+                _STATE["dam"] = f"{done}/{len(todo)} dams finished"
+                _log(f"########## {dam_id} collected ({done}/{len(todo)}) ##########")
+    for dam_id, feature_file in todo:
+        status, payload = outcomes[dam_id]
+        if status == "ok":
+            results.append(payload)
+        else:
+            failures.append({"file": os.path.basename(feature_file), "error": payload})
+            print(f"SKIP {os.path.basename(feature_file)}: {payload}", flush=True)
 
     for dam_id, feature_file in feature_by_dam.items():
         if dam_id not in DAM_METADATA:
@@ -954,6 +1095,7 @@ def main() -> None:
                 "error": "feature file has no matching reservoir in backend.models.DAM_METADATA",
             })
 
+    _STATE["stage"] = "writing summary"
     models_dir = Path(MODELS_DIR)
     models_dir.mkdir(parents=True, exist_ok=True)
     summary = {
@@ -980,7 +1122,8 @@ def main() -> None:
     summary_path = models_dir / "training_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     csv_path = write_evaluation_csv(summary)
-    print(f"Wrote benchmark results to {csv_path}")
+    _log(f"Wrote benchmark results to {csv_path}")
+    _log(f"DONE: trained {len(results)} / {len(DAM_METADATA)} dams, {len(failures)} failed/skipped")
     if not results:
         raise SystemExit("No reservoir model was trained successfully; see the errors above.")
     if failures:

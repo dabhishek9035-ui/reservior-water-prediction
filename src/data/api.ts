@@ -50,6 +50,19 @@ export async function fetchDams(signal?: AbortSignal): Promise<Dam[]> {
   return values.map(adaptReservoir);
 }
 
+export type RainfallReference = {
+  dam_id: string;
+  source: string;
+  latest_date: string | null;
+  points: Array<{ date: string; rainfall_mm: number }>;
+};
+
+export async function fetchRainfallReference(damId: string, signal?: AbortSignal): Promise<RainfallReference> {
+  const response = await fetch(`${base}/api/rainfall/${encodeURIComponent(damId)}`, { signal });
+  if (!response.ok) throw new Error(`Rainfall reference unavailable (${response.status})`);
+  return response.json();
+}
+
 export async function fetchHistory(dam: Dam, asOf: string, days: number, signal?: AbortSignal): Promise<LevelPoint[]> {
   if (USE_MOCK) return makeHistory(dam, asOf, days);
   const from = new Date(`${asOf}T12:00:00`); from.setDate(from.getDate() - days + 1);

@@ -77,6 +77,7 @@ Copy `.env.example` to `.env.local` and configure these frontend variables:
 | Variable | Default | Description |
 | --- | --- | --- |
 | `NEXT_PUBLIC_API_BASE_URL` | `http://127.0.0.1:8000` | FastAPI base URL used by the browser. |
+| `AGENT_BASE_URL` | `http://127.0.0.1:8100` | Agent service URL used by the same-origin Next.js chat proxy. |
 | `NEXT_PUBLIC_USE_MOCK` | `false` | Set to `true` to use generated demo records instead of the backend. |
 
 Restart the Next.js process after changing environment variables. `src/config.ts` also contains the displayed repository link and project copy.

@@ -138,7 +138,8 @@ flowchart TD
 
 For local development, run the Next.js dashboard and the hydrology API as
 separate processes. Start the dam-agent separately when chat is enabled. The
-frontend uses `NEXT_PUBLIC_API_BASE_URL` for the hydrology API and
-`NEXT_PUBLIC_AGENT_BASE_URL` for the agent service. If a production frontend
+frontend uses `NEXT_PUBLIC_API_BASE_URL` for the hydrology API. Chat requests
+use a same-origin Next.js proxy configured by the server-side `AGENT_BASE_URL`.
+If a production frontend
 build is copied to `frontend/dist`, the FastAPI service can serve its static
 assets as a single-process deployment.

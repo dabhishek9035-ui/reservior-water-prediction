@@ -1,6 +1,8 @@
 export const GITHUB_URL = 'https://github.com/dabhishek9035-ui/societal-project';
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://127.0.0.1:8000';
-export const AGENT_BASE_URL = process.env.NEXT_PUBLIC_AGENT_BASE_URL ?? 'http://127.0.0.1:8100';
+// Route agent traffic through Next.js so browser requests always reach the
+// backend configured for the frontend host (including remote deployments).
+export const AGENT_BASE_URL = '/api/agent';
 export const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === 'true';
 
 export const projectInfo = {

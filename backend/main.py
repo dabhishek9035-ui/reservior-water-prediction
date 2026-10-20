@@ -1,5 +1,7 @@
 import os
 import sys
+import csv
+from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -28,6 +30,7 @@ app.add_middleware(
 
 reservoir_service = ReservoirService()
 forecast_service = ForecastService()
+RAINFALL_DIR = Path(__file__).resolve().parent.parent / "data" / "rainfall"
 
 class SimulationRequest(BaseModel):
     rain_factor: float = Field(default=1.0, ge=0.0, le=3.0, description="Multiplier for upstream catchment precipitation (1.0 = baseline, 1.5 = +50%)")
@@ -90,6 +93,32 @@ def simulate_catchment_scenario(dam_id: str, req: SimulationRequest):
 def get_model_evaluation():
     """Returns model benchmark scores (RMSE, MAE, Nash-Sutcliffe Efficiency NSE, R2) across horizons."""
     return reservoir_service.get_evaluation_metrics()
+
+@app.get("/api/rainfall/{dam_id}")
+def get_rainfall_reference(dam_id: str):
+    """Return the latest seven available point-rainfall observations for a dam."""
+    if not dam_id or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_" for ch in dam_id):
+        raise HTTPException(status_code=400, detail="Invalid reservoir id.")
+    path = RAINFALL_DIR / f"{dam_id}_dam_ready.csv"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Rainfall reference is unavailable for this reservoir.")
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as source:
+            rows = [
+                {"date": row["date"], "rainfall_mm": float(row["rainfall_mm"])}
+                for row in csv.DictReader(source)
+                if row.get("date") and row.get("rainfall_mm") not in (None, "")
+            ]
+        rows.sort(key=lambda row: row["date"])
+        latest = rows[-7:]
+    except (OSError, KeyError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail="Could not read rainfall reference data.") from exc
+    return {
+        "dam_id": dam_id,
+        "source": "Open-Meteo historical point rainfall near the reservoir",
+        "latest_date": latest[-1]["date"] if latest else None,
+        "points": latest,
+    }
 
 # Serve static frontend dist if built
 from fastapi.staticfiles import StaticFiles

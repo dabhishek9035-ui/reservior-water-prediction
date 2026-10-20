@@ -41,6 +41,12 @@ const SUGGESTIONS: Record<string, string[]> = {
     'Show me the 30-day outlook',
     'What does persistence baseline mean?',
   ],
+  simulation: [
+    'How should I read this flood scenario?',
+    'Which nearby places are listed?',
+    'What should residents prepare?',
+    'How is the 7-day level calculated?',
+  ],
 };
 
 const AGENT_AVATAR = '/agent-avatar.png';
@@ -96,14 +102,15 @@ const CHAT_CSS = `
 .chat-body{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:16px;
   scrollbar-width:thin;scrollbar-color:rgba(93,225,238,.2) transparent}
 
-.chat-msg{display:flex;gap:10px;align-items:flex-start;animation:msg-in .2s ease-out}
+.chat-msg{display:flex;width:100%;min-width:0;gap:10px;align-items:flex-start;animation:msg-in .2s ease-out}
 @keyframes msg-in{from{opacity:0;transform:translateY(8px)}}
 .chat-msg.user{flex-direction:row-reverse}
 .chat-msg-avatar{width:30px;height:30px;border-radius:50%;flex:none;display:grid;place-items:center;
   border:1px solid rgba(93,225,238,.2);overflow:hidden}
 .chat-msg-avatar img{width:100%;height:100%;object-fit:cover}
 .chat-msg-avatar.user-avatar{background:rgba(93,225,238,.12);color:#5de1ee}
-.chat-msg-bubble{max-width:82%;padding:12px 15px;border-radius:16px;font-size:13px;line-height:1.65;
+.chat-msg>div:last-child{min-width:0;max-width:82%}
+.chat-msg-bubble{display:block;width:fit-content;min-width:42px;max-width:100%;padding:12px 15px;border-radius:16px;font-size:13px;line-height:1.65;
   word-break:break-word;white-space:pre-wrap}
 .chat-msg.user .chat-msg-bubble{
   background:linear-gradient(135deg,rgba(93,225,238,.18),rgba(93,225,238,.08));
@@ -188,8 +195,8 @@ export default function ChatDrawer() {
   const setHorizon = useAppStore((s) => s.setHorizon);
 
   // Detect the current page
-  const page: 'home' | 'dams' | 'predictions' =
-    pathname === '/predictions' ? 'predictions' : pathname === '/dams' ? 'dams' : 'home';
+  const page: 'home' | 'dams' | 'predictions' | 'simulation' =
+    pathname === '/simulation' ? 'simulation' : pathname === '/predictions' ? 'predictions' : pathname === '/dams' ? 'dams' : 'home';
 
   // Build page context from current state
   const getPageContext = useCallback((): PageContext => {
@@ -206,16 +213,21 @@ export default function ChatDrawer() {
   // Check agent health periodically so online/offline updates dynamically
   useEffect(() => {
     let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const check = () => {
       checkAgentHealth().then((h) => {
-        if (active) setHealth(h);
+        if (active) {
+          setHealth(h);
+          // Probe less often while the optional service is offline, and only
+          // schedule the next request after this one completes.
+          timer = setTimeout(check, h.online ? 30000 : 60000);
+        }
       });
     };
     check();
-    const interval = setInterval(check, 3000);
     return () => {
       active = false;
-      clearInterval(interval);
+      if (timer) clearTimeout(timer);
     };
   }, []);
 
@@ -296,7 +308,7 @@ export default function ChatDrawer() {
             m.id === assistantId
               ? {
                   ...m,
-                  content: m.content || `Sorry, I couldn't reach the assistant. ${error.message}`,
+                  content: m.content || 'Pengu could not reach the chat service. Start the Dam Agent on port 8100, then try again.',
                   streaming: false,
                   warnings: ['agent_unreachable'],
                 }
@@ -344,7 +356,7 @@ export default function ChatDrawer() {
           onClick={() => setOpen(true)}
           aria-label="Open chat assistant"
         >
-          <img src={AGENT_AVATAR} alt="Jala assistant" />
+          <img src={AGENT_AVATAR} alt="Pengu assistant" />
           {health?.online && (
             <span
               className="fab-badge"
@@ -359,9 +371,9 @@ export default function ChatDrawer() {
         <div className="chat-drawer" role="dialog" aria-label="Chat assistant">
           {/* Header */}
           <div className="chat-header">
-            <img className="chat-header-avatar" src={AGENT_AVATAR} alt="Jala" />
+            <img className="chat-header-avatar" src={AGENT_AVATAR} alt="Pengu" />
             <div className="chat-header-info">
-              <strong>Jala Assistant</strong>
+              <strong>Pengu</strong>
               <span className={health?.llmReachable ? 'status-online' : health?.online ? 'status-raw' : 'status-offline'}>
                 <span className={`chat-header-dot ${health?.llmReachable ? 'online' : health?.online ? 'raw' : health ? 'offline' : ''}`} />
                 {health === null
@@ -370,7 +382,7 @@ export default function ChatDrawer() {
                   ? `ONLINE · ${health.model ?? 'QWEN 7B'}`
                   : health.online
                   ? 'RAW DATA MODE · OLLAMA CONNECTING'
-                  : 'AGENT OFFLINE · RUN PORT 8100'}
+                  : 'AGENT OFFLINE · START SERVICE :8100'}
               </span>
             </div>
             <button className="chat-close" onClick={() => setOpen(false)} aria-label="Close chat">
@@ -383,7 +395,7 @@ export default function ChatDrawer() {
             {messages.length === 0 && (
               <div className="chat-empty">
                 <img src={AGENT_AVATAR} alt="" />
-                <h3>Jala Assistant</h3>
+                <h3>Pengu</h3>
                 <p>
                   Ask me about Karnataka's reservoirs, water levels, forecasts,
                   the LSTM model, data sources, or affected regions.
