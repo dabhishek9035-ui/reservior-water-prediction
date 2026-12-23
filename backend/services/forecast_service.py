@@ -15,6 +15,7 @@ from backend.models import (
     MODELS_DIR,
     FEATURES_DIR,
     IMD_DIR,
+    build_tabular_window_features,
 )
 from backend.services.reservoir_service import ReservoirService
 
@@ -23,18 +24,25 @@ class ForecastService:
         self.device = torch.device("cpu")
         self._model_cache = {}
         self._scaler_cache = {}
+        self._gbdt_cache = {}
         self._model_cache_signature = {}
 
     def _load_model_and_scalers(self, dam_id: str):
         model_path = os.path.join(MODELS_DIR, f"{dam_id}_lstm.pth")
         scaler_x_path = os.path.join(MODELS_DIR, f"{dam_id}_scaler_x.pkl")
         scaler_y_path = os.path.join(MODELS_DIR, f"{dam_id}_scaler_y.pkl")
+        manifest_path = os.path.join(MODELS_DIR, f"{dam_id}_manifest.json")
+        gbdt_path = os.path.join(MODELS_DIR, f"{dam_id}_gbdt.pkl")
         paths = (model_path, scaler_x_path, scaler_y_path)
 
         if not all(os.path.exists(path) for path in paths):
             raise FileNotFoundError(f"Model or scalers missing for reservoir {dam_id}")
 
-        signature = tuple(os.stat(path).st_mtime_ns for path in paths)
+        signature = (
+            *(os.stat(path).st_mtime_ns for path in paths),
+            os.stat(manifest_path).st_mtime_ns if os.path.exists(manifest_path) else 0,
+            os.stat(gbdt_path).st_mtime_ns if os.path.exists(gbdt_path) else 0,
+        )
         if dam_id in self._model_cache and self._model_cache_signature.get(dam_id) == signature:
             return self._model_cache[dam_id], self._scaler_cache[f"{dam_id}_x"], self._scaler_cache[f"{dam_id}_y"]
 
@@ -42,7 +50,6 @@ class ForecastService:
         scaler_y = joblib.load(scaler_y_path)
 
         feat_cols = list(scaler_x.feature_names_in_)
-        manifest_path = os.path.join(MODELS_DIR, f"{dam_id}_manifest.json")
         manifest = {}
         if os.path.exists(manifest_path):
             with open(manifest_path, "r", encoding="utf-8") as file:
@@ -52,9 +59,17 @@ class ForecastService:
         model.load_state_dict(torch.load(model_path, map_location=self.device))
         model.eval()
 
+        gbdt_bundle = None
+        if os.path.exists(gbdt_path):
+            try:
+                gbdt_bundle = joblib.load(gbdt_path)
+            except (ImportError, Exception):
+                gbdt_bundle = None
+
         self._model_cache[dam_id] = (model, feat_cols)
         self._scaler_cache[f"{dam_id}_x"] = scaler_x
         self._scaler_cache[f"{dam_id}_y"] = scaler_y
+        self._gbdt_cache[dam_id] = gbdt_bundle
         self._model_cache_signature[dam_id] = signature
 
         return (model, feat_cols), scaler_x, scaler_y
@@ -168,6 +183,31 @@ class ForecastService:
             trend_config = strategies.get("t+30", {})
             trend_shrink = float(trend_config.get("trend_shrink", trend_shrink))
             trend_max_gap_days = int(trend_config.get("trend_max_observation_gap_days", trend_max_gap_days))
+
+        # Optional hybrid LSTM + LightGBM blend (used by improved reservoirs).
+        gbdt_bundle = self._gbdt_cache.get(dam_id)
+        blend_weights = manifest.get("hybrid_blend_weights")
+        if gbdt_bundle is not None and isinstance(blend_weights, dict):
+            x_tab = build_tabular_window_features(
+                seq_df,
+                max_capacity,
+                clean_extras=gbdt_bundle.get("clean_extras", ()),
+                use_flows=bool(gbdt_bundle.get("use_flows", True)),
+            )
+            huber_mix = float(gbdt_bundle.get("huber_mix", 0.5))
+            scale_cap = max_capacity if gbdt_bundle.get("scale_by_capacity", False) else 1.0
+            hybrid_shrink = manifest.get("hybrid_shrink_by_horizon", {})
+            models_mae = gbdt_bundle.get("models_mae", [])
+            models_huber = gbdt_bundle.get("models_huber", [])
+            if len(models_mae) == len(horizons) and len(models_huber) == len(horizons):
+                for idx, horizon in enumerate(horizons):
+                    key = f"t+{horizon}"
+                    p_mae = float(models_mae[idx].predict(x_tab)[0])
+                    p_hub = float(models_huber[idx].predict(x_tab)[0])
+                    gbdt_delta = ((1.0 - huber_mix) * p_mae + huber_mix * p_hub) * scale_cap
+                    w = float(blend_weights.get(key, 1.0))
+                    alpha = float(hybrid_shrink.get(key, 1.0))
+                    pred_delta_raw[idx] = alpha * (w * pred_delta_raw[idx] + (1.0 - w) * gbdt_delta)
 
         # The training pipeline selects this fallback only when its discounted
         # recent-trend baseline beats persistence in both validation blocks.

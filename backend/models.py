@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Sequence
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
@@ -189,3 +189,116 @@ class IndependentHorizonLSTM(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.cat([self.models[f"h{horizon}"](x) for horizon in self.horizons], dim=-1)
+
+
+def _col_array(df: pd.DataFrame, col: str) -> np.ndarray:
+    """Safely extract a numeric column as a float64 numpy array."""
+    if col not in df.columns:
+        return np.zeros(len(df), dtype=np.float64)
+    return pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+
+
+def build_tabular_batch_features(
+    frame: pd.DataFrame,
+    origins: np.ndarray,
+    capacity: float,
+    clean_extras: Sequence[str] = (),
+    use_flows: bool = True,
+    window_len: int = 14,
+) -> np.ndarray:
+    """Compute strictly causal window-aggregated tabular features for a batch of origins.
+
+    Uses only the ``window_len`` rows ending at each origin ``i`` (``[i-window_len+1..i]``)
+    so training and ``ForecastService`` inference share identical feature math.
+    """
+    cap = max(float(capacity), 1e-6)
+    idx = np.asarray(origins, dtype=np.int64)
+
+    s = _col_array(frame, "Current_Storage_TMC") / cap
+    s1 = _col_array(frame, "storage_lag_1") / cap
+    s2 = _col_array(frame, "storage_lag_2") / cap
+    s7 = _col_array(frame, "storage_lag_7") / cap
+    s14 = _col_array(frame, "storage_lag_14") / cap
+    s30 = _col_array(frame, "storage_lag_30") / cap
+    rain = _col_array(frame, "RAINFALL")
+    r3 = _col_array(frame, "rain_roll_mean_3d")
+    r7 = _col_array(frame, "rain_roll_mean_7d")
+    r14 = _col_array(frame, "rain_roll_mean_14d")
+    r30 = _col_array(frame, "rain_roll_mean_30d")
+    sin_d = _col_array(frame, "sin_doy")
+    cos_d = _col_array(frame, "cos_doy")
+    mon = _col_array(frame, "is_monsoon")
+
+    sin2 = 2.0 * sin_d * cos_d
+    cos2 = cos_d * cos_d - sin_d * sin_d
+
+    d1 = s - s1
+    d2 = (s - s2) / 2.0
+    d7 = (s - s7) / 7.0
+    d14 = (s - s14) / 14.0
+    d30 = (s - s30) / 30.0
+    accel_7 = d1 - d7
+    accel_30 = d7 - d30
+    headroom = 1.0 - s
+
+    w_s_std = np.array([np.std(s[max(0, i - window_len + 1):i + 1]) for i in idx], dtype=np.float64)
+    w_s_max = np.array([np.max(s[max(0, i - window_len + 1):i + 1]) for i in idx], dtype=np.float64)
+    w_s_min = np.array([np.min(s[max(0, i - window_len + 1):i + 1]) for i in idx], dtype=np.float64)
+    w_r_max = np.array([np.max(rain[max(0, i - window_len + 1):i + 1]) for i in idx], dtype=np.float64)
+
+    cols: List[np.ndarray] = [
+        s[idx], headroom[idx], s1[idx], s7[idx], s14[idx], s30[idx],
+        d1[idx], d2[idx], d7[idx], d14[idx], d30[idx],
+        accel_7[idx], accel_30[idx],
+        w_s_std, w_s_max, w_s_min,
+        rain[idx], r3[idx], r7[idx], r14[idx], r30[idx], w_r_max,
+        sin_d[idx], cos_d[idx], sin2[idx], cos2[idx], mon[idx],
+    ]
+
+    if use_flows:
+        c_to_frac = 8.64e-5 / cap  # 1 cusec = 86,400 ft^3/s = 8.64e-5 TMC/day
+        inf = _col_array(frame, "Inflow (Cusecs)")
+        outf = _col_array(frame, "Outflow to River (Cusecs)")
+        cw = _col_array(frame, "Canal Withdrawal (Cusecs)")
+        net_flow = (inf - outf - cw) * c_to_frac
+        w_net_3d = np.array([np.mean(net_flow[max(0, i - 2):i + 1]) for i in idx], dtype=np.float64)
+        w_net_mean = np.array([np.mean(net_flow[max(0, i - window_len + 1):i + 1]) for i in idx], dtype=np.float64)
+        w_inf_max = np.array([np.max(inf[max(0, i - window_len + 1):i + 1]) * c_to_frac for i in idx], dtype=np.float64)
+        cols.extend([
+            inf[idx] * c_to_frac,
+            outf[idx] * c_to_frac,
+            cw[idx] * c_to_frac,
+            net_flow[idx],
+            w_net_3d,
+            w_net_mean,
+            w_inf_max,
+            _col_array(frame, "inflow_roll_mean_3d")[idx] * c_to_frac,
+            _col_array(frame, "inflow_roll_mean_7d")[idx] * c_to_frac,
+            _col_array(frame, "inflow_roll_mean_14d")[idx] * c_to_frac,
+        ])
+
+    for extra_col in clean_extras:
+        cols.append(_col_array(frame, extra_col)[idx])
+
+    mat = np.column_stack(cols)
+    return np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
+def build_tabular_window_features(
+    window_df: pd.DataFrame,
+    capacity: float,
+    clean_extras: Sequence[str] = (),
+    use_flows: bool = True,
+) -> np.ndarray:
+    """Compute the ``(1, F)`` tabular feature vector for a single forecast window."""
+    if window_df.empty:
+        raise ValueError("window_df must contain at least one row")
+    last_idx = np.array([len(window_df) - 1], dtype=np.int64)
+    return build_tabular_batch_features(
+        window_df,
+        last_idx,
+        capacity=capacity,
+        clean_extras=clean_extras,
+        use_flows=use_flows,
+        window_len=len(window_df),
+    )
